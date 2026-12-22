@@ -1,0 +1,239 @@
+name: Jarvis
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Criar e montar o app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p app/src/main/java/br/jarvis app/src/main/assets
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'br.jarvis'
+            compileSdk 35
+            defaultConfig { applicationId 'br.jarvis'; minSdk 26; targetSdk 35; versionCode 1; versionName '1.0' }
+          }
+          dependencies {
+            implementation 'net.java.dev.jna:jna:5.13.0@aar'
+            implementation 'com.alphacephei:vosk-android:0.3.47@aar'
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <queries>
+              <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+              <intent><action android:name="android.speech.RecognitionService"/></intent>
+            </queries>
+            <application android:label="Jarvis" android:theme="@android:style/Theme.Black.NoTitleBar">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".Ouvinte" android:exported="false" android:foregroundServiceType="microphone"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/br/jarvis/Main.java <<'EOF'
+          package br.jarvis;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.graphics.*;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.*;
+          import android.widget.*;
+
+          public class Main extends Activity {
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout l = new LinearLayout(this);
+              l.setOrientation(LinearLayout.VERTICAL);
+              l.setGravity(Gravity.CENTER);
+              View saturno = new View(this) {
+                @Override protected void onDraw(Canvas c) {
+                  float m = getWidth() / 2f;
+                  c.translate(m, getHeight() / 2f);
+                  c.rotate(-20);
+                  RectF r = new RectF(-m * .9f, -m * .26f, m * .9f, m * .26f);
+                  Paint anel = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  anel.setStyle(Paint.Style.STROKE);
+                  anel.setStrokeWidth(m * .08f);
+                  anel.setColor(0xffa8dcff);
+                  Paint bola = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  bola.setShader(new RadialGradient(-m * .18f, -m * .2f, m * .7f, 0xff5bb4ff, 0xff011c55, Shader.TileMode.CLAMP));
+                  c.drawArc(r, 180, 180, false, anel);
+                  c.drawCircle(0, 0, m * .5f, bola);
+                  c.drawArc(r, 0, 180, false, anel);
+                }
+              };
+              l.addView(saturno, new LinearLayout.LayoutParams(700, 700));
+              Button ligar = new Button(this);
+              ligar.setText("Ligar Jarvis");
+              ligar.setOnClickListener(v -> ligar());
+              l.addView(ligar);
+              Button parar = new Button(this);
+              parar.setText("Desligar");
+              parar.setOnClickListener(v -> stopService(new Intent(this, Ouvinte.class)));
+              l.addView(parar);
+              setContentView(l);
+            }
+            void ligar() {
+              if (checkSelfPermission("android.permission.RECORD_AUDIO") != 0) {
+                requestPermissions(new String[]{"android.permission.RECORD_AUDIO", "android.permission.POST_NOTIFICATIONS"}, 1);
+              } else if (!Settings.canDrawOverlays(this)) {
+                startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+              } else {
+                startForegroundService(new Intent(this, Ouvinte.class));
+              }
+            }
+          }
+          EOF
+          cat > app/src/main/java/br/jarvis/Ouvinte.java <<'EOF'
+          package br.jarvis;
+          import android.app.*;
+          import android.content.Intent;
+          import android.content.pm.*;
+          import android.os.*;
+          import android.speech.RecognizerIntent;
+          import android.speech.SpeechRecognizer;
+          import android.speech.tts.TextToSpeech;
+          import java.text.Normalizer;
+          import java.util.*;
+          import java.util.regex.*;
+          import org.json.JSONObject;
+          import org.vosk.Recognizer;
+          import org.vosk.android.SpeechService;
+          import org.vosk.android.StorageService;
+
+          public class Ouvinte extends Service implements org.vosk.android.RecognitionListener {
+            SpeechService mic;
+            TextToSpeech voz;
+            boolean ocupado;
+
+            @Override public IBinder onBind(Intent i) { return null; }
+
+            @Override public void onCreate() {
+              super.onCreate();
+              getSystemService(NotificationManager.class).createNotificationChannel(
+                  new NotificationChannel("j", "Jarvis", NotificationManager.IMPORTANCE_LOW));
+              startForeground(1, new Notification.Builder(this, "j").setContentTitle("Jarvis está ouvindo")
+                  .setSmallIcon(android.R.drawable.ic_btn_speak_now).build());
+              voz = new TextToSpeech(this, s -> { if (s == TextToSpeech.SUCCESS) voz.setLanguage(new Locale("pt", "BR")); });
+              StorageService.unpack(this, "model-pt", "model", modelo -> {
+                try {
+                  mic = new SpeechService(new Recognizer(modelo, 16000f), 16000f);
+                  mic.startListening(this);
+                  falar("Jarvis ligado");
+                } catch (Exception e) { stopSelf(); }
+              }, erro -> stopSelf());
+            }
+
+            static String limpar(String s) {
+              return Normalizer.normalize(s.toLowerCase(), Normalizer.Form.NFD).replaceAll("\\p{M}", "");
+            }
+            void falar(String t) { voz.speak(t, TextToSpeech.QUEUE_FLUSH, null, "j"); }
+
+            void escutar(String json) {
+              try {
+                JSONObject o = new JSONObject(json);
+                String t = limpar(o.optString("partial", o.optString("text")));
+                if (!ocupado && t.matches(".*\\b(jarvis|jarbas|jarvi|javis|ja vis|computador)\\b.*")) comando();
+              } catch (Exception e) { }
+            }
+            @Override public void onPartialResult(String h) { escutar(h); }
+            @Override public void onResult(String h) { escutar(h); }
+            @Override public void onFinalResult(String h) { }
+            @Override public void onError(Exception e) { stopSelf(); }
+            @Override public void onTimeout() { }
+
+            void voltar() {
+              ocupado = false;
+              if (mic != null) mic.startListening(this);
+            }
+
+            void comando() {
+              ocupado = true;
+              mic.stop();
+              SpeechRecognizer r = SpeechRecognizer.createSpeechRecognizer(this);
+              r.setRecognitionListener(new android.speech.RecognitionListener() {
+                public void onResults(Bundle b) {
+                  ArrayList<String> l = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                  if (l != null && !l.isEmpty()) executar(l.get(0));
+                  r.destroy();
+                  voltar();
+                }
+                public void onError(int e) { r.destroy(); voltar(); }
+                public void onReadyForSpeech(Bundle b) { }
+                public void onBeginningOfSpeech() { }
+                public void onRmsChanged(float v) { }
+                public void onBufferReceived(byte[] b) { }
+                public void onEndOfSpeech() { }
+                public void onPartialResults(Bundle b) { }
+                public void onEvent(int t, Bundle b) { }
+              });
+              r.startListening(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                  .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                  .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pt-BR"));
+            }
+
+            void executar(String t) {
+              Matcher m = Pattern.compile("(?:mand|envi)\\w*.*?(?:mensagem|whats\\w*|zap).*?\\b(?:dizendo|falando|que)\\b\\s+(.+)")
+                  .matcher(t.toLowerCase());
+              if (m.find()) {
+                abrir(new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, m.group(1))
+                    .setPackage("com.whatsapp"), "Escolha o contato e envie");
+                return;
+              }
+              String s = limpar(t).replace("zap", "whatsapp");
+              if (!s.contains("abr")) { falar("Não entendi"); return; }
+              PackageManager pm = getPackageManager();
+              String melhor = "";
+              Intent alvo = null;
+              Intent todos = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+              for (ResolveInfo a : pm.queryIntentActivities(todos, 0)) {
+                String n = limpar(a.loadLabel(pm).toString());
+                if (n.length() > melhor.length() && s.contains(n) && !n.equals("jarvis")) {
+                  melhor = n;
+                  alvo = pm.getLaunchIntentForPackage(a.activityInfo.packageName);
+                }
+              }
+              if (alvo == null) falar("Não achei esse aplicativo");
+              else abrir(alvo, "Abrindo " + melhor);
+            }
+
+            void abrir(Intent i, String frase) {
+              try { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); falar(frase); }
+              catch (Exception e) { falar("Não consegui abrir"); }
+            }
+
+            @Override public void onDestroy() {
+              if (mic != null) { mic.stop(); mic.shutdown(); mic = null; }
+              voz.shutdown();
+              super.onDestroy();
+            }
+          }
+          EOF
+          curl -sSfLo m.zip https://alphacephei.com/vosk/models/vosk-model-small-pt-0.3.zip
+          unzip -q m.zip
+          mv vosk-model-small-pt-0.3 app/src/main/assets/model-pt
+          echo pt1 > app/src/main/assets/model-pt/uuid
+          curl -sSfLo g.zip https://services.gradle.org/distributions/gradle-8.9-bin.zip
+          unzip -q g.zip
+          JAVA_HOME=$JAVA_HOME_17_X64 gradle-8.9/bin/gradle assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk jarvis.apk
+          gh release create "v$GITHUB_RUN_NUMBER" jarvis.apk --repo "$GITHUB_REPOSITORY" --title Jarvis --notes Jarvis
